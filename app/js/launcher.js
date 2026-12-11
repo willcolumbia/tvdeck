@@ -107,6 +107,12 @@
     data.inputs.forEach(function (input) {
       items['key:' + input.key] = { key: 'key:' + input.key, kind: 'key', name: input.name, badge: 'Input', ref: input };
     });
+    // Custom tile images chosen on the phone replace the app's own icon or
+    // the line icon, wherever the tile appears.
+    var images = Store.get('tileImages') || {};
+    Object.keys(images).forEach(function (key) {
+      if (items[key] && images[key]) items[key].icon = images[key];
+    });
     return items;
   }
 
@@ -117,8 +123,10 @@
     });
     var favorites = Store.get('favorites').slice();
     var links = Store.get('webLinks').slice();
+    var images = JSON.parse(JSON.stringify(Store.get('tileImages') || {}));
     // The full state is the revision; avoids accepting edits against stale data.
-    return { revision: JSON.stringify([favorites, links]), favorites: favorites, webLinks: links, items: items };
+    return { revision: JSON.stringify([favorites, links, images]), favorites: favorites, webLinks: links,
+      tileImages: images, items: items };
   }
 
   function syncPhoneFavorites() {
@@ -127,6 +135,7 @@
       if (edit && edit.revision === favoritesSnapshot().revision) {
         Store.set('webLinks', edit.webLinks);
         Store.set('favorites', edit.favorites);
+        if (edit.tileImages) Store.set('tileImages', edit.tileImages);
         buildRows();
         if (mode === 'home') render();
         toast('Favorites updated from your phone');

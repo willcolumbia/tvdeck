@@ -47,6 +47,7 @@ artwork, and available versions may differ.
 - **About**: see the TVDeck package, Tizen platform and installed TizenBrew versions when available, alongside the creator's GitHub profile.
 - **Personal categories**: Settings → App categories lets you pick from a list for each app or return it to Automatic.
 - **Phone favorites**: with TVDeck open, scan its phone QR code to add, rename, remove and reorder favorite shortcuts or pin installed apps and inputs. Changes are sent to the running launcher; stale edits must be reloaded before saving.
+- **Custom tile images**: on the phone page, tap **Image** next to a favorite and paste a picture's web address to use it instead of the app's icon or the line icon. Leave it empty to go back to the default. The TVDeck service fetches the picture, so any HTTP(S) image works.
 - **No ads, no telemetry**. Module and update files use jsDelivr and GitHub;
   weather and any calendar or Home Assistant integrations make their own requests.
 

@@ -268,6 +268,11 @@ var Platform = (function () {
 
   function iconUrl(path) {
     if (!path) return '';
+    // Custom images from the web: the service fetches them and adds CORS
+    // headers, so the tile can sample their colors like app icons.
+    if (/^https?:\/\//i.test(path)) {
+      return IS_TV || serviceUp ? SERVICE + '/api/image?url=' + encodeURIComponent(path) : path;
+    }
     if (path.indexOf('/') !== 0) return path;
     // On the TV, icons can only be read by the service (file:// is blocked).
     return IS_TV || serviceUp ? SERVICE + '/api/icon?path=' + encodeURIComponent(path) : 'file://' + path;

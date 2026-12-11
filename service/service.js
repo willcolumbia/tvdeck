@@ -22,6 +22,7 @@
  *     GET  /api/inbox            queued phone messages (clears them)
  *     POST /api/key              { key: "KEY_HDMI1" } -> TV remote key
  *     GET  /api/icon?path=       app icon file from the TV filesystem
+ *     GET  /api/image?url=       custom tile image, fetched from the web
  *     GET  /api/inputs           configured input tiles
  *     GET  /api/calendar         upcoming events from the ICS feed
  *     GET  /api/ha/states        configured Home Assistant entities
@@ -145,16 +146,28 @@ function tvdeckService() {
           res.resume();
           var next = urlLib.resolve(url, res.headers.location);
           var keep = res.statusCode === 307 || res.statusCode === 308;
-          resolve(fetchFn(next, keep ? options : { headers: options.headers }, redirects + 1));
+          resolve(fetchFn(next, keep ? options : { headers: options.headers, maxBytes: options.maxBytes }, redirects + 1));
           return;
         }
         var chunks = [];
-        res.on('data', function (chunk) { chunks.push(chunk); });
+        var size = 0;
+        res.on('data', function (chunk) {
+          size += chunk.length;
+          if (options.maxBytes && size > options.maxBytes) {
+            req.abort();
+            reject(new Error('Response too large'));
+            return;
+          }
+          chunks.push(chunk);
+        });
         res.on('end', function () {
-          var body = Buffer.concat(chunks).toString('utf8');
+          var raw = Buffer.concat(chunks);
+          var body = raw.toString('utf8');
           resolve({
             ok: res.statusCode >= 200 && res.statusCode < 300,
             status: res.statusCode,
+            headers: res.headers,
+            buffer: raw,
             text: function () { return Promise.resolve(body); },
             json: function () {
               return new Promise(function (ok, fail) {
@@ -657,6 +670,52 @@ function tvdeckService() {
     });
   }
 
+  // Custom tile images: fetched once from the web and kept in memory, with
+  // CORS headers so the launcher can sample their colors.
+  var IMAGE_MAX_BYTES = 2 * 1024 * 1024;
+  var IMAGE_CACHE_MAX = 40;
+  var imageCache = {};
+  var imageCacheOrder = [];
+
+  function isImageUrl(value) {
+    return typeof value === 'string' && value.length <= 2000 && /^https?:\/\/[^\s]+$/i.test(value);
+  }
+
+  function serveImage(res, imageUrl) {
+    if (!isImageUrl(imageUrl)) return send(res, 400, { error: 'Not an image URL' });
+    function reply(image) {
+      res.writeHead(200, { 'Content-Type': image.type, 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'max-age=86400' });
+      res.end(image.data);
+    }
+    if (imageCache[imageUrl]) return reply(imageCache[imageUrl]);
+    fetchFn(imageUrl, { headers: { 'User-Agent': 'TVDeck', 'Accept': 'image/*' }, maxBytes: IMAGE_MAX_BYTES }).then(function (r) {
+      var type = String((r.headers && r.headers['content-type']) || '').split(';')[0].trim().toLowerCase();
+      if (!r.ok) return send(res, 502, { error: 'Image request failed (' + r.status + ')' });
+      if (type.indexOf('image/') !== 0) return send(res, 415, { error: 'Not an image' });
+      var image = { type: type, data: r.buffer };
+      imageCache[imageUrl] = image;
+      imageCacheOrder.push(imageUrl);
+      if (imageCacheOrder.length > IMAGE_CACHE_MAX) delete imageCache[imageCacheOrder.shift()];
+      reply(image);
+    }).catch(fail(res));
+  }
+
+  // Phone edits: item key -> image URL. Unknown tiles are dropped.
+  function validTileImages(images, allowed) {
+    if (images === undefined) return {};
+    if (!images || typeof images !== 'object' || Array.isArray(images)) return null;
+    var keys = Object.keys(images);
+    if (keys.length > 100) return null;
+    var clean = {};
+    for (var i = 0; i < keys.length; i++) {
+      var key = keys[i];
+      if (!isImageUrl(images[key])) return null;
+      // Skip tiles that no longer exist, e.g. a shortcut deleted on the TV.
+      if (allowed.indexOf(key) !== -1) clean[key] = images[key];
+    }
+    return clean;
+  }
+
   function fail(res) {
     return function (err) { send(res, 502, { error: err.message }); };
   }
@@ -708,7 +767,9 @@ function tvdeckService() {
         var allowed = phoneSnapshot.items.map(function (item) { return item.key; }).filter(function (key) { return key.indexOf('web:') !== 0; });
         links.forEach(function (link) { allowed.push('web:' + link.url); });
         if (!body.favorites.every(function (key, i) { return typeof key === 'string' && allowed.indexOf(key) !== -1 && body.favorites.indexOf(key) === i; })) return send(res, 400, { error: 'Invalid favorite' });
-        phoneEdit = { revision: body.revision, favorites: body.favorites, webLinks: links };
+        var images = validTileImages(body.tileImages, allowed);
+        if (!images) return send(res, 400, { error: 'Each tile image needs an HTTP(S) image URL' });
+        phoneEdit = { revision: body.revision, favorites: body.favorites, webLinks: links, tileImages: images };
         return send(res, 202, { ok: true, message: 'Sent to TVDeck; keep TVDeck open to apply.' });
       }).catch(fail(res));
     }
@@ -757,6 +818,7 @@ function tvdeckService() {
       }).catch(fail(res));
     }
     if (route === 'GET /api/icon') return serveIcon(res, url.query.path);
+    if (route === 'GET /api/image') return serveImage(res, url.query.url);
     if (route === 'GET /api/inputs') return send(res, 200, { inputs: parseInputs() });
     if (route === 'GET /api/calendar') {
       return upcomingEvents().then(function (events) {
@@ -840,7 +902,7 @@ function tvdeckService() {
     '<label for="link">Link or text</label><input id="link" placeholder="Paste a link or type a message" autocomplete="off">',
     '<button id="send">Send to TV</button></div><div class="msg" id="send-msg"></div>',
     '<h2>Favorites and shortcuts</h2><div class="group">',
-    '<p class="hint">Open TVDeck on your TV, then edit your favorites here.</p><div id="favorites"></div>',
+    '<p class="hint">Open TVDeck on your TV, then edit your favorites here. Tap Image to use your own picture for a tile.</p><div id="favorites"></div>',
     '<label for="favAdd">Add an existing app or input</label><select id="favAdd"></select><button id="pinItem">Add to favorites</button>',
     '<label for="shortcutName">New shortcut name</label><input id="shortcutName" maxlength="100" placeholder="My website">',
     '<label for="shortcutUrl">Website URL</label><input id="shortcutUrl" type="url" placeholder="https://example.com">',
@@ -860,8 +922,8 @@ function tvdeckService() {
     'var pin=new URLSearchParams(location.search).get("pin")||prompt("PIN shown on the TV")||"";',
     'function $(id){return document.getElementById(id)}',
     'function post(path,body){body.pin=pin;return fetch(path,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)}).then(function(r){return r.json().then(function(j){if(!r.ok)throw new Error(j.error||r.status);return j})})}',
-    'var favoriteState=null;function renderFavorites(){var box=$("favorites");box.textContent="";var s=favoriteState;if(!s)return;s.favorites.forEach(function(key,i){var item=s.items.filter(function(x){return x.key===key})[0];var link=s.webLinks.filter(function(x){return "web:"+x.url===key})[0];var row=document.createElement("div");row.style.margin="12px 0";var title=document.createElement("span");title.textContent=link?link.name:(item?item.name:key);row.appendChild(title);function button(label,fn,disabled){var b=document.createElement("button");b.textContent=label;b.style.cssText="width:auto;margin:4px;padding:8px";b.disabled=disabled;b.onclick=fn;row.appendChild(b)}button("↑",function(){var v=s.favorites.splice(i,1)[0];s.favorites.splice(i-1,0,v);renderFavorites()},i===0);button("↓",function(){var v=s.favorites.splice(i,1)[0];s.favorites.splice(i+1,0,v);renderFavorites()},i===s.favorites.length-1);if(link)button("Rename",function(){var n=prompt("Shortcut name",link.name);if(n&&n.trim()){link.name=n.trim().slice(0,100);renderFavorites()}});button("Remove",function(){s.favorites.splice(i,1);renderFavorites()});box.appendChild(row)});var sel=$("favAdd");sel.textContent="";s.items.forEach(function(item){if(s.favorites.indexOf(item.key)!==-1)return;var o=document.createElement("option");o.value=item.key;o.textContent=item.name;sel.appendChild(o)})}',
-    'fetch("/api/favorites?pin="+encodeURIComponent(pin)).then(function(r){return r.json()}).then(function(s){if(s.error){$("favorites-msg").textContent=s.error;return}favoriteState=s;renderFavorites()}).catch(function(){$("favorites-msg").textContent="Could not load favorites"});',
+    'var favoriteState=null;function renderFavorites(){var box=$("favorites");box.textContent="";var s=favoriteState;if(!s)return;s.favorites.forEach(function(key,i){var item=s.items.filter(function(x){return x.key===key})[0];var link=s.webLinks.filter(function(x){return "web:"+x.url===key})[0];var row=document.createElement("div");row.style.margin="12px 0";var title=document.createElement("span");title.textContent=link?link.name:(item?item.name:key);var art=s.tileImages[key];if(art){var thumb=document.createElement("img");thumb.src=art;thumb.alt="";thumb.style.cssText="width:48px;height:27px;object-fit:cover;border-radius:4px;vertical-align:middle;margin-right:8px;background:#2c2c2e";row.appendChild(thumb)}row.appendChild(title);function button(label,fn,disabled){var b=document.createElement("button");b.textContent=label;b.style.cssText="width:auto;margin:4px;padding:8px";b.disabled=disabled;b.onclick=fn;row.appendChild(b)}button("↑",function(){var v=s.favorites.splice(i,1)[0];s.favorites.splice(i-1,0,v);renderFavorites()},i===0);button("↓",function(){var v=s.favorites.splice(i,1)[0];s.favorites.splice(i+1,0,v);renderFavorites()},i===s.favorites.length-1);button("Image",function(){var u=prompt("Image URL for "+title.textContent+" (leave empty for the default)",s.tileImages[key]||"");if(u===null)return;u=u.trim();if(!u)delete s.tileImages[key];else if(/^https?:\\/\\/\\S+$/i.test(u)&&u.length<=2000)s.tileImages[key]=u;else{$("favorites-msg").textContent="Enter an HTTP(S) image URL";return}renderFavorites()});if(link)button("Rename",function(){var n=prompt("Shortcut name",link.name);if(n&&n.trim()){link.name=n.trim().slice(0,100);renderFavorites()}});button("Remove",function(){s.favorites.splice(i,1);renderFavorites()});box.appendChild(row)});var sel=$("favAdd");sel.textContent="";s.items.forEach(function(item){if(s.favorites.indexOf(item.key)!==-1)return;var o=document.createElement("option");o.value=item.key;o.textContent=item.name;sel.appendChild(o)})}',
+    'fetch("/api/favorites?pin="+encodeURIComponent(pin)).then(function(r){return r.json()}).then(function(s){if(s.error){$("favorites-msg").textContent=s.error;return}favoriteState=s;s.tileImages=s.tileImages||{};renderFavorites()}).catch(function(){$("favorites-msg").textContent="Could not load favorites"});',
     '$("pinItem").onclick=function(){if(favoriteState&&$("favAdd").value){favoriteState.favorites.push($("favAdd").value);renderFavorites()}};',
     '$("addShortcut").onclick=function(){if(!favoriteState)return;var n=$("shortcutName").value.trim(),u=$("shortcutUrl").value.trim();if(!n||!/^https?:/i.test(u)||u.indexOf("://")<0||/\\s/.test(u)){ $("favorites-msg").textContent="Enter a name and an HTTP(S) URL";return}if(favoriteState.webLinks.some(function(x){return x.url===u})){ $("favorites-msg").textContent="That shortcut already exists";return}favoriteState.webLinks.push({name:n,url:u});favoriteState.favorites.push("web:"+u);$("shortcutName").value="";$("shortcutUrl").value="";renderFavorites()};',
     '$("saveFavorites").onclick=function(){if(!favoriteState)return;post("/api/favorites",favoriteState).then(function(r){$("favorites-msg").textContent=r.message;$("saveFavorites").disabled=true}).catch(function(e){$("favorites-msg").textContent=e.message})};',
