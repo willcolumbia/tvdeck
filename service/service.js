@@ -17,6 +17,8 @@
  *     POST /api/send             { pin, url } or { pin, text }
  *     GET  /api/settings?pin=    widget settings (token masked)
  *     POST /api/settings         { pin, ...settings }
+ *     POST /api/background/upload?pin=  raw JPEG/PNG/WebP body (6 MB max)
+ *     POST /api/background/clear { pin }
  *   Launcher (localhost only):
  *     GET  /api/info             { ip, port, pin, phoneUrl }
  *     GET  /api/inbox            queued phone messages (clears them)
@@ -24,6 +26,7 @@
  *     GET  /api/icon?path=       app icon file from the TV filesystem
  *     GET  /api/image?url=       custom tile image, fetched from the web
  *     GET  /api/background       background picture URL ({ url })
+ *     GET  /api/background/image the picture uploaded from the phone
  *     GET  /api/inputs           configured input tiles
  *     GET  /api/calendar         upcoming events from the ICS feed
  *     GET  /api/ha/states        configured Home Assistant entities
@@ -53,6 +56,8 @@ function tvdeckService() {
   var ON_TV = TV_HOST === '127.0.0.1';
   var SHARE_DIR = '/home/owner/share';
   var CONFIG_FILE = fs.existsSync(SHARE_DIR) ? SHARE_DIR + '/tvdeck.json' : pathLib.resolve('.tvdeck.json');
+  var BACKGROUND_FILE = fs.existsSync(SHARE_DIR) ? SHARE_DIR + '/tvdeck-background' : pathLib.resolve('.tvdeck-background');
+  var BACKGROUND_MAX_BYTES = 6 * 1024 * 1024;
   var TIZENBREW_CONFIG = SHARE_DIR + '/tizenbrewConfig.json';
   var ICON_ROOTS = ['/opt/', '/usr/'];
   var ICON_TYPES = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.svg': 'image/svg+xml' };
@@ -89,6 +94,7 @@ function tvdeckService() {
       haToken: '',
       haEntities: '',
       backgroundUrl: '',
+      backgroundUpload: '',   // "<mime type>;<upload time>" for a picture sent from the phone
       inputs: 'HDMI 1=KEY_HDMI1\nHDMI 2=KEY_HDMI2\nHDMI 3=KEY_HDMI3\nLive TV=KEY_TV'
     };
   }
@@ -117,6 +123,7 @@ function tvdeckService() {
       haTokenSet: !!config.haToken,
       haEntities: config.haEntities,
       backgroundUrl: config.backgroundUrl,
+      backgroundUploaded: !!config.backgroundUpload,
       inputs: config.inputs
     };
   }
@@ -722,6 +729,36 @@ function tvdeckService() {
     return clean;
   }
 
+  // Pictures uploaded from the phone stay on the TV. Accept only real
+  // JPEG, PNG or WebP files, by their first bytes.
+  function imageType(buf) {
+    if (buf.length > 3 && buf[0] === 0xFF && buf[1] === 0xD8 && buf[2] === 0xFF) return 'image/jpeg';
+    if (buf.length > 8 && buf.toString('hex', 0, 8) === '89504e470d0a1a0a') return 'image/png';
+    if (buf.length > 12 && buf.toString('ascii', 0, 4) === 'RIFF' && buf.toString('ascii', 8, 12) === 'WEBP') return 'image/webp';
+    return null;
+  }
+
+  function readRaw(req, max) {
+    return new Promise(function (resolve, reject) {
+      var chunks = [];
+      var size = 0;
+      req.on('data', function (chunk) {
+        size += chunk.length;
+        if (size > max) { reject(new Error('Picture is too large (6 MB max)')); req.destroy(); return; }
+        chunks.push(chunk);
+      });
+      req.on('end', function () { resolve(Buffer.concat(chunks)); });
+      req.on('error', reject);
+    });
+  }
+
+  function backgroundUrlForLauncher() {
+    if (config.backgroundUrl) return config.backgroundUrl;
+    if (!config.backgroundUpload) return '';
+    var at = config.backgroundUpload.split(';')[1] || '0';
+    return 'http://127.0.0.1:' + PORT + '/api/background/image?v=' + encodeURIComponent(at);
+  }
+
   function fail(res) {
     return function (err) { send(res, 502, { error: err.message }); };
   }
@@ -779,6 +816,29 @@ function tvdeckService() {
         return send(res, 202, { ok: true, message: 'Sent to TVDeck; keep TVDeck open to apply.' });
       }).catch(fail(res));
     }
+    if (route === 'POST /api/background/upload') {
+      if (!checkPin(url.query.pin)) return send(res, 403, { error: 'Wrong PIN' });
+      return readRaw(req, BACKGROUND_MAX_BYTES).then(function (data) {
+        var type = imageType(data);
+        if (!type) return send(res, 415, { error: 'Send a JPEG, PNG or WebP picture' });
+        fs.writeFile(BACKGROUND_FILE, data, function (err) {
+          if (err) return send(res, 500, { error: 'Could not save the picture' });
+          config.backgroundUpload = type + ';' + Date.now();
+          config.backgroundUrl = ''; // the uploaded picture replaces a web link
+          writeConfig();
+          send(res, 200, publicSettings());
+        });
+      }).catch(function (err) { send(res, 413, { error: err.message }); });
+    }
+    if (route === 'POST /api/background/clear') {
+      return readBody(req).then(function (body) {
+        if (!checkPin(body.pin)) return send(res, 403, { error: 'Wrong PIN' });
+        config.backgroundUpload = '';
+        config.backgroundUrl = '';
+        writeConfig();
+        fs.unlink(BACKGROUND_FILE, function () { send(res, 200, publicSettings()); });
+      }).catch(fail(res));
+    }
     if (route === 'POST /api/settings') {
       return readBody(req).then(function (body) {
         if (!checkPin(body.pin)) return send(res, 403, { error: 'Wrong PIN' });
@@ -828,7 +888,15 @@ function tvdeckService() {
     }
     if (route === 'GET /api/icon') return serveIcon(res, url.query.path);
     if (route === 'GET /api/image') return serveImage(res, url.query.url);
-    if (route === 'GET /api/background') return send(res, 200, { url: config.backgroundUrl || '' });
+    if (route === 'GET /api/background') return send(res, 200, { url: backgroundUrlForLauncher() });
+    if (route === 'GET /api/background/image') {
+      if (!config.backgroundUpload) return send(res, 404, { error: 'No picture' });
+      return fs.readFile(BACKGROUND_FILE, function (err, data) {
+        if (err) return send(res, 404, { error: 'No picture' });
+        res.writeHead(200, { 'Content-Type': config.backgroundUpload.split(';')[0], 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'max-age=31536000' });
+        res.end(data);
+      });
+    }
     if (route === 'GET /api/inputs') return send(res, 200, { inputs: parseInputs() });
     if (route === 'GET /api/calendar') {
       return upcomingEvents().then(function (events) {
@@ -918,8 +986,11 @@ function tvdeckService() {
     '<label for="shortcutUrl">Website URL</label><input id="shortcutUrl" type="url" placeholder="https://example.com">',
     '<button id="addShortcut">Add shortcut</button><button id="saveFavorites">Send changes to TV</button></div><div class="msg" id="favorites-msg"></div>',
     '<h2>Background</h2><div class="group">',
-    '<label for="backgroundUrl">Background image URL</label><input id="backgroundUrl" type="url" placeholder="https://example.com/photo.jpg">',
-    '<p class="hint">A wide photo works best. Leave empty for the plain background. Saved with Save settings.</p></div>',
+    '<label for="backgroundFile">Upload a picture</label><input id="backgroundFile" type="file" accept="image/*">',
+    '<button id="uploadBackground">Upload picture</button><button id="clearBackground">Remove background</button>',
+    '<p class="hint" id="background-status"></p>',
+    '<label for="backgroundUrl">Or use a picture from the web</label><input id="backgroundUrl" type="url" placeholder="https://example.com/photo.jpg">',
+    '<p class="hint">A wide photo works best. A web link is saved with Save settings and replaces an uploaded picture.</p></div>',
     '<h2>Inputs</h2><div class="group">',
     '<label for="inputs">One per line: Name=KEY</label><textarea id="inputs"></textarea>',
     '<p class="hint">Keys: KEY_HDMI1-4, KEY_TV, KEY_SOURCE. Example: PlayStation=KEY_HDMI2</p></div>',
@@ -940,7 +1011,11 @@ function tvdeckService() {
     '$("pinItem").onclick=function(){if(favoriteState&&$("favAdd").value){favoriteState.favorites.push($("favAdd").value);renderFavorites()}};',
     '$("addShortcut").onclick=function(){if(!favoriteState)return;var n=$("shortcutName").value.trim(),u=$("shortcutUrl").value.trim();if(!n||!/^https?:/i.test(u)||u.indexOf("://")<0||/\\s/.test(u)){ $("favorites-msg").textContent="Enter a name and an HTTP(S) URL";return}if(favoriteState.webLinks.some(function(x){return x.url===u})){ $("favorites-msg").textContent="That shortcut already exists";return}favoriteState.webLinks.push({name:n,url:u});favoriteState.favorites.push("web:"+u);$("shortcutName").value="";$("shortcutUrl").value="";renderFavorites()};',
     '$("saveFavorites").onclick=function(){if(!favoriteState)return;post("/api/favorites",favoriteState).then(function(r){$("favorites-msg").textContent=r.message;$("saveFavorites").disabled=true}).catch(function(e){$("favorites-msg").textContent=e.message})};',
-    'function fill(s){["calendarUrl","haUrl","haEntities","inputs","backgroundUrl"].forEach(function(k){$(k).value=s[k]||""});$("haToken").placeholder=s.haTokenSet?"Saved. Leave empty to keep it":"Paste token"}',
+    'function fill(s){["calendarUrl","haUrl","haEntities","inputs","backgroundUrl"].forEach(function(k){$(k).value=s[k]||""});$("haToken").placeholder=s.haTokenSet?"Saved. Leave empty to keep it":"Paste token";$("background-status").textContent=s.backgroundUploaded?"Using your uploaded picture.":(s.backgroundUrl?"Using the picture from the web link below.":"No background picture.")}',
+    // Shrink big photos to 1920 px wide on the phone before sending them.
+    'function shrink(file){return new Promise(function(ok){var img=new Image();img.onload=function(){var w=img.naturalWidth,h=img.naturalHeight,k=Math.min(1,1920/w);if(k===1&&file.size<1500000){URL.revokeObjectURL(img.src);return ok(file)}var c=document.createElement("canvas");c.width=Math.round(w*k);c.height=Math.round(h*k);c.getContext("2d").drawImage(img,0,0,c.width,c.height);URL.revokeObjectURL(img.src);c.toBlob(function(b){ok(b||file)},"image/jpeg",0.88)};img.onerror=function(){ok(file)};img.src=URL.createObjectURL(file)})}',
+    '$("uploadBackground").onclick=function(){var f=$("backgroundFile").files[0];if(!f){$("background-status").textContent="Choose a picture first";return}$("background-status").textContent="Uploading...";shrink(f).then(function(b){return fetch("/api/background/upload?pin="+encodeURIComponent(pin),{method:"POST",headers:{"Content-Type":b.type||"application/octet-stream"},body:b})}).then(function(r){return r.json().then(function(j){if(!r.ok)throw new Error(j.error||r.status);return j})}).then(function(s){fill(s);$("background-status").textContent="Uploaded. It appears on the TV within 30 seconds."}).catch(function(e){$("background-status").textContent=e.message})};',
+    '$("clearBackground").onclick=function(){post("/api/background/clear",{}).then(function(s){fill(s);$("background-status").textContent="Background removed."}).catch(function(e){$("background-status").textContent=e.message})};',
     'fetch("/api/settings?pin="+encodeURIComponent(pin)).then(function(r){return r.json()}).then(function(s){if(s.error){$("save-msg").textContent=s.error}else fill(s)});',
     '$("send").onclick=function(){var v=$("link").value.trim();if(!v)return;var isUrl=/^(https?:\\/\\/|www\\.)/i.test(v);',
     'post("/api/send",isUrl?{url:/^www\\./i.test(v)?"https://"+v:v}:{text:v}).then(function(){$("send-msg").textContent="Sent";$("link").value=""}).catch(function(e){$("send-msg").textContent=e.message})};',
