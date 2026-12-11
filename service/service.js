@@ -955,7 +955,7 @@ function tvdeckService() {
  * development (TV_HOST set) and inside the fetched copy itself.
  */
 (function () {
-  var REPO = 'AtfastrSlushyMaker/tvdeck';
+  var REPO = 'willcolumbia/tvdeck'; // fork: self-update from this fork, not upstream
   var dev = typeof process !== 'undefined' && process.env && process.env.TV_HOST;
   if (dev || typeof TVDECK_SERVICE_FRESH !== 'undefined') return tvdeckService();
 
