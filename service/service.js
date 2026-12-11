@@ -57,9 +57,12 @@ function tvdeckService() {
   var ICON_TYPES = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.svg': 'image/svg+xml' };
   var MAX_BODY = 64 * 1024;
 
-  // Old Node lacks Buffer.from/alloc.
+  // Old Node lacks Buffer.from/alloc. Node 4.0-4.4 (Tizen 3/4 TVs) has a
+  // Buffer.from, but it is Uint8Array.from, which reads the encoding as a
+  // map function ("base64 is not a function").
+  var HAS_BUFFER_FROM = typeof Buffer.from === 'function' && Buffer.from !== Uint8Array.from;
   function bufFrom(data, encoding) {
-    return Buffer.from ? Buffer.from(data, encoding) : new Buffer(data, encoding);
+    return HAS_BUFFER_FROM ? Buffer.from(data, encoding) : new Buffer(data, encoding);
   }
 
   function bufAlloc(size) {
@@ -731,11 +734,11 @@ function tvdeckService() {
     if (route === 'GET /') return send(res, 200, PHONE_PAGE);
     if (route === 'GET /favicon.png') {
       res.writeHead(200, { 'Content-Type': 'image/png', 'Cache-Control': 'max-age=604800' });
-      return res.end(Buffer.from ? Buffer.from(FAVICON_PNG, 'base64') : new Buffer(FAVICON_PNG, 'base64'));
+      return res.end(bufFrom(FAVICON_PNG, 'base64'));
     }
     if (route === 'GET /icon.png') {
       res.writeHead(200, { 'Content-Type': 'image/png', 'Cache-Control': 'max-age=604800' });
-      return res.end(Buffer.from ? Buffer.from(ICON_PNG, 'base64') : new Buffer(ICON_PNG, 'base64'));
+      return res.end(bufFrom(ICON_PNG, 'base64'));
     }
     if (route === 'POST /api/send') {
       return readBody(req).then(function (body) {
