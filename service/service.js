@@ -23,6 +23,7 @@
  *     POST /api/key              { key: "KEY_HDMI1" } -> TV remote key
  *     GET  /api/icon?path=       app icon file from the TV filesystem
  *     GET  /api/image?url=       custom tile image, fetched from the web
+ *     GET  /api/background       background picture URL ({ url })
  *     GET  /api/inputs           configured input tiles
  *     GET  /api/calendar         upcoming events from the ICS feed
  *     GET  /api/ha/states        configured Home Assistant entities
@@ -87,6 +88,7 @@ function tvdeckService() {
       haUrl: '',
       haToken: '',
       haEntities: '',
+      backgroundUrl: '',
       inputs: 'HDMI 1=KEY_HDMI1\nHDMI 2=KEY_HDMI2\nHDMI 3=KEY_HDMI3\nLive TV=KEY_TV'
     };
   }
@@ -114,6 +116,7 @@ function tvdeckService() {
       haUrl: config.haUrl,
       haTokenSet: !!config.haToken,
       haEntities: config.haEntities,
+      backgroundUrl: config.backgroundUrl,
       inputs: config.inputs
     };
   }
@@ -779,7 +782,10 @@ function tvdeckService() {
     if (route === 'POST /api/settings') {
       return readBody(req).then(function (body) {
         if (!checkPin(body.pin)) return send(res, 403, { error: 'Wrong PIN' });
-        ['calendarUrl', 'haUrl', 'haEntities', 'inputs'].forEach(function (k) {
+        if (typeof body.backgroundUrl === 'string' && body.backgroundUrl.trim() && !isImageUrl(body.backgroundUrl.trim())) {
+          return send(res, 400, { error: 'Background image needs an HTTP(S) image URL' });
+        }
+        ['calendarUrl', 'haUrl', 'haEntities', 'inputs', 'backgroundUrl'].forEach(function (k) {
           if (typeof body[k] === 'string') config[k] = body[k].trim();
         });
         if (typeof body.haToken === 'string' && body.haToken.trim()) config.haToken = body.haToken.trim();
@@ -822,6 +828,7 @@ function tvdeckService() {
     }
     if (route === 'GET /api/icon') return serveIcon(res, url.query.path);
     if (route === 'GET /api/image') return serveImage(res, url.query.url);
+    if (route === 'GET /api/background') return send(res, 200, { url: config.backgroundUrl || '' });
     if (route === 'GET /api/inputs') return send(res, 200, { inputs: parseInputs() });
     if (route === 'GET /api/calendar') {
       return upcomingEvents().then(function (events) {
@@ -910,6 +917,9 @@ function tvdeckService() {
     '<label for="shortcutName">New shortcut name</label><input id="shortcutName" maxlength="100" placeholder="My website">',
     '<label for="shortcutUrl">Website URL</label><input id="shortcutUrl" type="url" placeholder="https://example.com">',
     '<button id="addShortcut">Add shortcut</button><button id="saveFavorites">Send changes to TV</button></div><div class="msg" id="favorites-msg"></div>',
+    '<h2>Background</h2><div class="group">',
+    '<label for="backgroundUrl">Background image URL</label><input id="backgroundUrl" type="url" placeholder="https://example.com/photo.jpg">',
+    '<p class="hint">A wide photo works best. Leave empty for the plain background. Saved with Save settings.</p></div>',
     '<h2>Inputs</h2><div class="group">',
     '<label for="inputs">One per line: Name=KEY</label><textarea id="inputs"></textarea>',
     '<p class="hint">Keys: KEY_HDMI1-4, KEY_TV, KEY_SOURCE. Example: PlayStation=KEY_HDMI2</p></div>',
@@ -930,11 +940,11 @@ function tvdeckService() {
     '$("pinItem").onclick=function(){if(favoriteState&&$("favAdd").value){favoriteState.favorites.push($("favAdd").value);renderFavorites()}};',
     '$("addShortcut").onclick=function(){if(!favoriteState)return;var n=$("shortcutName").value.trim(),u=$("shortcutUrl").value.trim();if(!n||!/^https?:/i.test(u)||u.indexOf("://")<0||/\\s/.test(u)){ $("favorites-msg").textContent="Enter a name and an HTTP(S) URL";return}if(favoriteState.webLinks.some(function(x){return x.url===u})){ $("favorites-msg").textContent="That shortcut already exists";return}favoriteState.webLinks.push({name:n,url:u});favoriteState.favorites.push("web:"+u);$("shortcutName").value="";$("shortcutUrl").value="";renderFavorites()};',
     '$("saveFavorites").onclick=function(){if(!favoriteState)return;post("/api/favorites",favoriteState).then(function(r){$("favorites-msg").textContent=r.message;$("saveFavorites").disabled=true}).catch(function(e){$("favorites-msg").textContent=e.message})};',
-    'function fill(s){["calendarUrl","haUrl","haEntities","inputs"].forEach(function(k){$(k).value=s[k]||""});$("haToken").placeholder=s.haTokenSet?"Saved. Leave empty to keep it":"Paste token"}',
+    'function fill(s){["calendarUrl","haUrl","haEntities","inputs","backgroundUrl"].forEach(function(k){$(k).value=s[k]||""});$("haToken").placeholder=s.haTokenSet?"Saved. Leave empty to keep it":"Paste token"}',
     'fetch("/api/settings?pin="+encodeURIComponent(pin)).then(function(r){return r.json()}).then(function(s){if(s.error){$("save-msg").textContent=s.error}else fill(s)});',
     '$("send").onclick=function(){var v=$("link").value.trim();if(!v)return;var isUrl=/^(https?:\\/\\/|www\\.)/i.test(v);',
     'post("/api/send",isUrl?{url:/^www\\./i.test(v)?"https://"+v:v}:{text:v}).then(function(){$("send-msg").textContent="Sent";$("link").value=""}).catch(function(e){$("send-msg").textContent=e.message})};',
-    '$("save").onclick=function(){post("/api/settings",{calendarUrl:$("calendarUrl").value,haUrl:$("haUrl").value,haToken:$("haToken").value,haEntities:$("haEntities").value,inputs:$("inputs").value})',
+    '$("save").onclick=function(){post("/api/settings",{calendarUrl:$("calendarUrl").value,haUrl:$("haUrl").value,haToken:$("haToken").value,haEntities:$("haEntities").value,inputs:$("inputs").value,backgroundUrl:$("backgroundUrl").value})',
     '.then(function(s){fill(s);$("haToken").value="";$("save-msg").textContent="Saved"}).catch(function(e){$("save-msg").textContent=e.message})};',
     '</script></body></html>'
   ].join('\n');

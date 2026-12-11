@@ -108,6 +108,31 @@ html, body {
     #000 75%);
 }
 
+/* Optional background picture. It sits above the color wash, so the
+   focused tile's color still tints it slightly, and below the shade. */
+.wallpaper {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  background-position: center;
+  background-size: cover;
+  opacity: 0;
+  transition: opacity 1200ms var(--ease);
+}
+
+body.has-wallpaper .wallpaper { opacity: 0.82; }
+
+/* A lighter shade than the default black fade, so the picture shows. */
+body.has-wallpaper .backdrop-shade {
+  background: linear-gradient(180deg,
+    rgba(0, 0, 0, 0.2) 0%,
+    rgba(0, 0, 0, 0.35) 35%,
+    rgba(0, 0, 0, 0.6) 60%,
+    rgba(0, 0, 0, 0.78) 100%);
+}
+
 .viewport {
   position: fixed;
   z-index: 1;

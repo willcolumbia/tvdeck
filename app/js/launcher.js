@@ -56,6 +56,7 @@
     shelfMeta: document.getElementById('shelf-meta'),
     washes: document.querySelectorAll('.wash'),
     backdropLight: document.querySelector('.backdrop-light'),
+    wallpaper: document.getElementById('wallpaper'),
     settingsGlyph: document.getElementById('settings-glyph'),
     settingsTitle: document.getElementById('settings-title'),
     settingsSubtitle: document.getElementById('settings-subtitle'),
@@ -831,6 +832,31 @@
         render();
       }
     });
+  }
+
+  // Background picture from the phone page. Only swap it in once it has
+  // loaded, so a slow or broken link never leaves a blank screen.
+  var wallpaperUrl = '';
+  function loadWallpaper() {
+    return Platform.service('/api/background').then(function (res) {
+      var url = (res && res.url) || '';
+      if (url === wallpaperUrl) return;
+      wallpaperUrl = url;
+      if (!url) {
+        document.body.classList.remove('has-wallpaper');
+        return;
+      }
+      var probe = new Image();
+      probe.onload = function () {
+        if (wallpaperUrl !== url) return;
+        els.wallpaper.style.backgroundImage = 'url("' + url.replace(/["\\]/g, '\\$&') + '")';
+        document.body.classList.add('has-wallpaper');
+      };
+      probe.onerror = function () {
+        if (wallpaperUrl === url) document.body.classList.remove('has-wallpaper');
+      };
+      probe.src = url;
+    }).catch(ignore);
   }
 
   function markLoaded() {
@@ -1956,6 +1982,8 @@
   loadWeather();
   setInterval(loadWeather, 30 * 60 * 1000);
   setInterval(loadGlance, 30 * 1000);
+  loadWallpaper();
+  setInterval(loadWallpaper, 30 * 1000);
   setInterval(rotateTicker, 6000);
   noteActivity();
   // The loading mark only shows if the first load takes noticeably long.
