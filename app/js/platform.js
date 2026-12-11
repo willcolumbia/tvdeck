@@ -270,6 +270,8 @@ var Platform = (function () {
     if (!path) return '';
     // Custom images from the web: the service fetches them and adds CORS
     // headers, so the tile can sample their colors like app icons.
+    // Pictures uploaded from the phone are already served by the service.
+    if (path.indexOf(SERVICE + '/api/tile-image/') === 0) return path;
     if (/^https?:\/\//i.test(path)) {
       return IS_TV || serviceUp ? SERVICE + '/api/image?url=' + encodeURIComponent(path) : path;
     }

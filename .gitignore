@@ -4,3 +4,4 @@ node_modules/
 .claude/
 .tvdeck.json
 .tvdeck-background
+.tvdeck-tiles/

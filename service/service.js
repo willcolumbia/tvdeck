@@ -19,6 +19,8 @@
  *     POST /api/settings         { pin, ...settings }
  *     POST /api/background/upload?pin=  raw JPEG/PNG/WebP body (6 MB max)
  *     POST /api/background/clear { pin }
+ *     POST /api/tile-image/upload?pin=  raw JPEG/PNG/WebP body (2 MB max)
+ *     GET  /api/tile-image/<hash>.<ext>  an uploaded tile picture
  *   Launcher (localhost only):
  *     GET  /api/info             { ip, port, pin, phoneUrl }
  *     GET  /api/inbox            queued phone messages (clears them)
@@ -58,6 +60,10 @@ function tvdeckService() {
   var CONFIG_FILE = fs.existsSync(SHARE_DIR) ? SHARE_DIR + '/tvdeck.json' : pathLib.resolve('.tvdeck.json');
   var BACKGROUND_FILE = fs.existsSync(SHARE_DIR) ? SHARE_DIR + '/tvdeck-background' : pathLib.resolve('.tvdeck-background');
   var BACKGROUND_MAX_BYTES = 6 * 1024 * 1024;
+  var TILE_DIR = fs.existsSync(SHARE_DIR) ? SHARE_DIR + '/tvdeck-tiles' : pathLib.resolve('.tvdeck-tiles');
+  var TILE_MAX_BYTES = 2 * 1024 * 1024;
+  var TILE_EXT = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp' };
+  var TILE_TYPE = { jpg: 'image/jpeg', png: 'image/png', webp: 'image/webp' };
   var TIZENBREW_CONFIG = SHARE_DIR + '/tizenbrewConfig.json';
   var ICON_ROOTS = ['/opt/', '/usr/'];
   var ICON_TYPES = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.svg': 'image/svg+xml' };
@@ -744,11 +750,31 @@ function tvdeckService() {
       var size = 0;
       req.on('data', function (chunk) {
         size += chunk.length;
-        if (size > max) { reject(new Error('Picture is too large (6 MB max)')); req.destroy(); return; }
+        if (size > max) { reject(new Error('Picture is too large (' + Math.round(max / 1048576) + ' MB max)')); req.destroy(); return; }
         chunks.push(chunk);
       });
       req.on('end', function () { resolve(Buffer.concat(chunks)); });
       req.on('error', reject);
+    });
+  }
+
+  // Tile pictures uploaded from the phone: named by their content hash, so
+  // the same picture uploaded twice is stored once.
+  function saveTileImage(data, type, done) {
+    var name = crypto.createHash('sha1').update(data).digest('hex').slice(0, 16) + '.' + TILE_EXT[type];
+    try { if (!fs.existsSync(TILE_DIR)) fs.mkdirSync(TILE_DIR); } catch (e) { return done(e); }
+    fs.writeFile(TILE_DIR + '/' + name, data, function (err) {
+      done(err, 'http://127.0.0.1:' + PORT + '/api/tile-image/' + name);
+    });
+  }
+
+  function serveTileImage(res, name) {
+    var match = /^[0-9a-f]{16}\.(jpg|png|webp)$/.exec(name || '');
+    if (!match) return send(res, 404, { error: 'Not found' });
+    fs.readFile(TILE_DIR + '/' + name, function (err, data) {
+      if (err) return send(res, 404, { error: 'Not found' });
+      res.writeHead(200, { 'Content-Type': TILE_TYPE[match[1]], 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'max-age=31536000' });
+      res.end(data);
     });
   }
 
@@ -815,6 +841,22 @@ function tvdeckService() {
         phoneEdit = { revision: body.revision, favorites: body.favorites, webLinks: links, tileImages: images };
         return send(res, 202, { ok: true, message: 'Sent to TVDeck; keep TVDeck open to apply.' });
       }).catch(fail(res));
+    }
+    // Uploaded tile pictures: readable without the PIN, so the phone page can
+    // show thumbnails; names are unguessable content hashes.
+    if (req.method === 'GET' && url.pathname.indexOf('/api/tile-image/') === 0) {
+      return serveTileImage(res, url.pathname.slice('/api/tile-image/'.length));
+    }
+    if (route === 'POST /api/tile-image/upload') {
+      if (!checkPin(url.query.pin)) return send(res, 403, { error: 'Wrong PIN' });
+      return readRaw(req, TILE_MAX_BYTES).then(function (data) {
+        var type = imageType(data);
+        if (!type) return send(res, 415, { error: 'Send a JPEG, PNG or WebP picture' });
+        saveTileImage(data, type, function (err, imageUrl) {
+          if (err) return send(res, 500, { error: 'Could not save the picture' });
+          send(res, 200, { url: imageUrl });
+        });
+      }).catch(function (err) { send(res, 413, { error: err.message }); });
     }
     if (route === 'POST /api/background/upload') {
       if (!checkPin(url.query.pin)) return send(res, 403, { error: 'Wrong PIN' });
@@ -980,7 +1022,8 @@ function tvdeckService() {
     '<label for="link">Link or text</label><input id="link" placeholder="Paste a link or type a message" autocomplete="off">',
     '<button id="send">Send to TV</button></div><div class="msg" id="send-msg"></div>',
     '<h2>Favorites and shortcuts</h2><div class="group">',
-    '<p class="hint">Open TVDeck on your TV, then edit your favorites here. Tap Image to use your own picture for a tile.</p><div id="favorites"></div>',
+    '<p class="hint">Open TVDeck on your TV, then edit your favorites here. Tap Upload to use a picture from this device, or Image to paste a picture link.</p><div id="favorites"></div>',
+    '<input id="tileFile" type="file" accept="image/*" hidden>',
     '<label for="favAdd">Add an existing app or input</label><select id="favAdd"></select><button id="pinItem">Add to favorites</button>',
     '<label for="shortcutName">New shortcut name</label><input id="shortcutName" maxlength="100" placeholder="My website">',
     '<label for="shortcutUrl">Website URL</label><input id="shortcutUrl" type="url" placeholder="https://example.com">',
@@ -1006,15 +1049,16 @@ function tvdeckService() {
     'var pin=new URLSearchParams(location.search).get("pin")||prompt("PIN shown on the TV")||"";',
     'function $(id){return document.getElementById(id)}',
     'function post(path,body){body.pin=pin;return fetch(path,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)}).then(function(r){return r.json().then(function(j){if(!r.ok)throw new Error(j.error||r.status);return j})})}',
-    'var favoriteState=null;function renderFavorites(){var box=$("favorites");box.textContent="";var s=favoriteState;if(!s)return;s.favorites.forEach(function(key,i){var item=s.items.filter(function(x){return x.key===key})[0];var link=s.webLinks.filter(function(x){return "web:"+x.url===key})[0];var row=document.createElement("div");row.style.margin="12px 0";var title=document.createElement("span");title.textContent=link?link.name:(item?item.name:key);var art=s.tileImages[key];if(art){var thumb=document.createElement("img");thumb.src=art;thumb.alt="";thumb.style.cssText="width:48px;height:27px;object-fit:cover;border-radius:4px;vertical-align:middle;margin-right:8px;background:#2c2c2e";row.appendChild(thumb)}row.appendChild(title);function button(label,fn,disabled){var b=document.createElement("button");b.textContent=label;b.style.cssText="width:auto;margin:4px;padding:8px";b.disabled=disabled;b.onclick=fn;row.appendChild(b)}button("↑",function(){var v=s.favorites.splice(i,1)[0];s.favorites.splice(i-1,0,v);renderFavorites()},i===0);button("↓",function(){var v=s.favorites.splice(i,1)[0];s.favorites.splice(i+1,0,v);renderFavorites()},i===s.favorites.length-1);button("Image",function(){var u=prompt("Image URL for "+title.textContent+" (leave empty for the default)",s.tileImages[key]||"");if(u===null)return;u=u.trim();if(!u)delete s.tileImages[key];else if(/^https?:\\/\\/\\S+$/i.test(u)&&u.length<=2000)s.tileImages[key]=u;else{$("favorites-msg").textContent="Enter an HTTP(S) image URL";return}renderFavorites()});if(link)button("Rename",function(){var n=prompt("Shortcut name",link.name);if(n&&n.trim()){link.name=n.trim().slice(0,100);renderFavorites()}});button("Remove",function(){s.favorites.splice(i,1);renderFavorites()});box.appendChild(row)});var sel=$("favAdd");sel.textContent="";s.items.forEach(function(item){if(s.favorites.indexOf(item.key)!==-1)return;var o=document.createElement("option");o.value=item.key;o.textContent=item.name;sel.appendChild(o)})}',
+    'var favoriteState=null;function renderFavorites(){var box=$("favorites");box.textContent="";var s=favoriteState;if(!s)return;s.favorites.forEach(function(key,i){var item=s.items.filter(function(x){return x.key===key})[0];var link=s.webLinks.filter(function(x){return "web:"+x.url===key})[0];var row=document.createElement("div");row.style.margin="12px 0";var title=document.createElement("span");title.textContent=link?link.name:(item?item.name:key);var art=s.tileImages[key];if(art){var thumb=document.createElement("img");thumb.src=art.replace(/^http:\\/\\/127\\.0\\.0\\.1:\\d+/,location.origin);thumb.alt="";thumb.style.cssText="width:48px;height:27px;object-fit:cover;border-radius:4px;vertical-align:middle;margin-right:8px;background:#2c2c2e";row.appendChild(thumb)}row.appendChild(title);function button(label,fn,disabled){var b=document.createElement("button");b.textContent=label;b.style.cssText="width:auto;margin:4px;padding:8px";b.disabled=disabled;b.onclick=fn;row.appendChild(b)}button("↑",function(){var v=s.favorites.splice(i,1)[0];s.favorites.splice(i-1,0,v);renderFavorites()},i===0);button("↓",function(){var v=s.favorites.splice(i,1)[0];s.favorites.splice(i+1,0,v);renderFavorites()},i===s.favorites.length-1);button("Upload",function(){tileUploadKey=key;$("tileFile").value="";$("tileFile").click()});button("Image",function(){var u=prompt("Image URL for "+title.textContent+" (leave empty for the default)",s.tileImages[key]||"");if(u===null)return;u=u.trim();if(!u)delete s.tileImages[key];else if(/^https?:\\/\\/\\S+$/i.test(u)&&u.length<=2000)s.tileImages[key]=u;else{$("favorites-msg").textContent="Enter an HTTP(S) image URL";return}renderFavorites()});if(link)button("Rename",function(){var n=prompt("Shortcut name",link.name);if(n&&n.trim()){link.name=n.trim().slice(0,100);renderFavorites()}});button("Remove",function(){s.favorites.splice(i,1);renderFavorites()});box.appendChild(row)});var sel=$("favAdd");sel.textContent="";s.items.forEach(function(item){if(s.favorites.indexOf(item.key)!==-1)return;var o=document.createElement("option");o.value=item.key;o.textContent=item.name;sel.appendChild(o)})}',
     'fetch("/api/favorites?pin="+encodeURIComponent(pin)).then(function(r){return r.json()}).then(function(s){if(s.error){$("favorites-msg").textContent=s.error;return}favoriteState=s;s.tileImages=s.tileImages||{};renderFavorites()}).catch(function(){$("favorites-msg").textContent="Could not load favorites"});',
     '$("pinItem").onclick=function(){if(favoriteState&&$("favAdd").value){favoriteState.favorites.push($("favAdd").value);renderFavorites()}};',
     '$("addShortcut").onclick=function(){if(!favoriteState)return;var n=$("shortcutName").value.trim(),u=$("shortcutUrl").value.trim();if(!n||!/^https?:/i.test(u)||u.indexOf("://")<0||/\\s/.test(u)){ $("favorites-msg").textContent="Enter a name and an HTTP(S) URL";return}if(favoriteState.webLinks.some(function(x){return x.url===u})){ $("favorites-msg").textContent="That shortcut already exists";return}favoriteState.webLinks.push({name:n,url:u});favoriteState.favorites.push("web:"+u);$("shortcutName").value="";$("shortcutUrl").value="";renderFavorites()};',
     '$("saveFavorites").onclick=function(){if(!favoriteState)return;post("/api/favorites",favoriteState).then(function(r){$("favorites-msg").textContent=r.message;$("saveFavorites").disabled=true}).catch(function(e){$("favorites-msg").textContent=e.message})};',
     'function fill(s){["calendarUrl","haUrl","haEntities","inputs","backgroundUrl"].forEach(function(k){$(k).value=s[k]||""});$("haToken").placeholder=s.haTokenSet?"Saved. Leave empty to keep it":"Paste token";$("background-status").textContent=s.backgroundUploaded?"Using your uploaded picture.":(s.backgroundUrl?"Using the picture from the web link below.":"No background picture.")}',
     // Shrink big photos to 1920 px wide on the phone before sending them.
-    'function shrink(file){return new Promise(function(ok){var img=new Image();img.onload=function(){var w=img.naturalWidth,h=img.naturalHeight,k=Math.min(1,1920/w);if(k===1&&file.size<1500000){URL.revokeObjectURL(img.src);return ok(file)}var c=document.createElement("canvas");c.width=Math.round(w*k);c.height=Math.round(h*k);c.getContext("2d").drawImage(img,0,0,c.width,c.height);URL.revokeObjectURL(img.src);c.toBlob(function(b){ok(b||file)},"image/jpeg",0.88)};img.onerror=function(){ok(file)};img.src=URL.createObjectURL(file)})}',
-    '$("uploadBackground").onclick=function(){var f=$("backgroundFile").files[0];if(!f){$("background-status").textContent="Choose a picture first";return}$("background-status").textContent="Uploading...";shrink(f).then(function(b){return fetch("/api/background/upload?pin="+encodeURIComponent(pin),{method:"POST",headers:{"Content-Type":b.type||"application/octet-stream"},body:b})}).then(function(r){return r.json().then(function(j){if(!r.ok)throw new Error(j.error||r.status);return j})}).then(function(s){fill(s);$("background-status").textContent="Uploaded. It appears on the TV within 30 seconds."}).catch(function(e){$("background-status").textContent=e.message})};',
+    'function shrink(file,maxW,maxBytes){return new Promise(function(ok){var img=new Image();img.onload=function(){var w=img.naturalWidth,h=img.naturalHeight,k=Math.min(1,maxW/w);if(k===1&&file.size<maxBytes){URL.revokeObjectURL(img.src);return ok(file)}var c=document.createElement("canvas");c.width=Math.round(w*k);c.height=Math.round(h*k);c.getContext("2d").drawImage(img,0,0,c.width,c.height);URL.revokeObjectURL(img.src);c.toBlob(function(b){ok(b||file)},"image/jpeg",0.88)};img.onerror=function(){ok(file)};img.src=URL.createObjectURL(file)})}',
+    '$("uploadBackground").onclick=function(){var f=$("backgroundFile").files[0];if(!f){$("background-status").textContent="Choose a picture first";return}$("background-status").textContent="Uploading...";shrink(f,1920,1500000).then(function(b){return fetch("/api/background/upload?pin="+encodeURIComponent(pin),{method:"POST",headers:{"Content-Type":b.type||"application/octet-stream"},body:b})}).then(function(r){return r.json().then(function(j){if(!r.ok)throw new Error(j.error||r.status);return j})}).then(function(s){fill(s);$("background-status").textContent="Uploaded. It appears on the TV within 30 seconds."}).catch(function(e){$("background-status").textContent=e.message})};',
+    'var tileUploadKey=null;$("tileFile").onchange=function(){var f=$("tileFile").files[0],key=tileUploadKey;if(!f||!key||!favoriteState)return;$("favorites-msg").textContent="Uploading picture...";shrink(f,800,400000).then(function(b){return fetch("/api/tile-image/upload?pin="+encodeURIComponent(pin),{method:"POST",headers:{"Content-Type":b.type||"application/octet-stream"},body:b})}).then(function(r){return r.json().then(function(j){if(!r.ok)throw new Error(j.error||r.status);return j})}).then(function(j){favoriteState.tileImages[key]=j.url;renderFavorites();$("saveFavorites").disabled=false;$("favorites-msg").textContent="Picture uploaded. Tap Send changes to TV to apply."}).catch(function(e){$("favorites-msg").textContent=e.message})};',
     '$("clearBackground").onclick=function(){post("/api/background/clear",{}).then(function(s){fill(s);$("background-status").textContent="Background removed."}).catch(function(e){$("background-status").textContent=e.message})};',
     'fetch("/api/settings?pin="+encodeURIComponent(pin)).then(function(r){return r.json()}).then(function(s){if(s.error){$("save-msg").textContent=s.error}else fill(s)});',
     '$("send").onclick=function(){var v=$("link").value.trim();if(!v)return;var isUrl=/^(https?:\\/\\/|www\\.)/i.test(v);',
