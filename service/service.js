@@ -940,11 +940,22 @@ function tvdeckService() {
 
   loadDeviceIP();
   if (HAS_TIZEN) refreshApps().catch(function () {}); // warm the app cache
-  http.createServer(function (req, res) {
+  var server = http.createServer(function (req, res) {
     try { handle(req, res); } catch (e) { send(res, 500, { error: e.message }); }
-  }).listen(PORT, '0.0.0.0', function () {
+  });
+  // Without a handler, a busy port (e.g. another TVDeck copy still running)
+  // throws and takes down TizenBrew's whole service process. Wait and retry.
+  var listenRetries = 0;
+  server.on('error', function (err) {
+    console.log('[tvdeck] service could not listen: ' + err.message);
+    if (err.code === 'EADDRINUSE' && listenRetries++ < 60) {
+      setTimeout(function () { server.listen(PORT, '0.0.0.0'); }, 5000);
+    }
+  });
+  server.on('listening', function () {
     console.log('[tvdeck] service listening on :' + PORT + ' (PIN ' + pin + ')');
   });
+  server.listen(PORT, '0.0.0.0');
 }
 
 /*
